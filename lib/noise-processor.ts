@@ -1,6 +1,7 @@
 "use client";
 
 import type { AudioProcessorOptions, Track, TrackProcessor } from "livekit-client";
+import { peakOf } from "@/lib/mic-level";
 import { NOISE_FILTER_NAME } from "@/lib/noise-filter";
 
 // The microphone through RNNoise: source → RNNoise worklet → a new track that LiveKit sends instead of the raw one.
@@ -39,6 +40,8 @@ class RnnoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOp
   private context?: AudioContext;
   private source?: MediaStreamAudioSourceNode;
   private node?: RnnoiseNode;
+  private analyser?: AnalyserNode;
+  private samples?: Float32Array<ArrayBuffer>;
   private destination?: MediaStreamAudioDestinationNode;
   private stallTimer?: number;
   private waitingForPage = false;
@@ -57,6 +60,8 @@ class RnnoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOp
       // One channel in and out: a stereo microphone is mixed down instead of losing its second channel.
       node.channelCount = 1;
       node.channelCountMode = "explicit";
+      const analyser = this.analyser = context.createAnalyser();
+      this.samples = new Float32Array(analyser.fftSize);
       const destination = this.destination = context.createMediaStreamDestination();
       destination.channelCount = 1;
       node.connect(destination);
@@ -78,6 +83,13 @@ class RnnoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOp
     this.connect(track);
   }
 
+  // How loud the microphone is before the filter (which turns a quiet room into zeros); null while nothing runs.
+  inputPeak(): number | null {
+    if (this.closed || !this.analyser || !this.samples || this.context?.state !== "running") return null;
+    this.analyser.getFloatTimeDomainData(this.samples);
+    return peakOf(this.samples);
+  }
+
   async destroy() {
     if (this.closed) return;
     this.closed = true;
@@ -97,6 +109,7 @@ class RnnoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOp
     this.source?.disconnect();
     this.source = this.context.createMediaStreamSource(new MediaStream([track]));
     this.source.connect(this.node);
+    if (this.analyser) this.source.connect(this.analyser);
   }
 
   // The browser may suspend or interrupt the context (another app takes the device, a call on a phone). It gets a moment
