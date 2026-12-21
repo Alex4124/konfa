@@ -175,7 +175,8 @@ export function grants(roomId: string, member: Pick<MemberRow, "role">, screenAp
 export async function joinToken(roomId: string, member: MemberRow): Promise<string> {
   const { key } = mediaConfig();
   const now = Math.floor(Date.now() / 1000);
-  return signToken({ iss: key, sub: member.id, name: member.name, iat: now, nbf: now - 5, exp: now + 3600, video: grants(roomId, member) });
+  // jti: two tokens made in the same second still differ, so a page that comes back sees a new one.
+  return signToken({ jti: crypto.randomUUID(), iss: key, sub: member.id, name: member.name, iat: now, nbf: now - 5, exp: now + 3600, video: grants(roomId, member) });
 }
 
 export async function appToken(roomId: string, memberId: string): Promise<string> {
@@ -212,7 +213,8 @@ export async function livekitRequest<T = Record<string, unknown>>(service: "Room
     iss: key, sub: "confa-server", iat: now, nbf: now - 5, exp: now + 300,
     video: { room: roomId, roomCreate: true, roomAdmin: true, roomRecord: true, roomList: true },
   });
-  const endpoint = url.replace(/^wss:/, "https:").replace(/^ws:/, "http:").replace(/\/$/, "");
+  // The media server on this machine: no trip through the public address and TLS for every call.
+  const endpoint = (env.LIVEKIT_API_URL || url).replace(/^wss:/, "https:").replace(/^ws:/, "http:").replace(/\/$/, "");
   const response = await fetch(`${endpoint}/twirp/livekit.${service}/${method}`, {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });

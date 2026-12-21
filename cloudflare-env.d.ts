@@ -2,6 +2,7 @@ declare namespace Cloudflare {
   interface Env {
     DB?: D1Database;
     LIVEKIT_URL?: string;
+    LIVEKIT_API_URL?: string;
     LIVEKIT_API_KEY?: string;
     LIVEKIT_API_SECRET?: string;
     R2_S3_ENDPOINT?: string;

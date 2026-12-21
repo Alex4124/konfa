@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RoomAudioRenderer, useParticipants, useRoomContext, useTracks } from "@livekit/components-react";
+import { RoomAudioRenderer, useAudioPlayback, useConnectionState, useParticipants, useRoomContext, useTracks } from "@livekit/components-react";
 import { ConnectionState, LocalVideoTrack, RoomEvent, Track, type LocalTrackPublication, type RemoteParticipant } from "livekit-client";
-import { AudioLines, Check, ChevronUp, Copy, Ellipsis, ExternalLink, EyeOff, Hand, MessageSquare, Mic, MicOff, MonitorUp, MonitorX, PhoneOff, PictureInPicture2, Presentation, Radio, Smile, SwitchCamera, Users, Video, VideoOff, X } from "lucide-react";
+import { AudioLines, Check, ChevronUp, Copy, Ellipsis, ExternalLink, EyeOff, Hand, MessageSquare, Mic, MicOff, MonitorUp, MonitorX, PhoneOff, PictureInPicture2, Presentation, Radio, Smile, SwitchCamera, Users, Video, VideoOff, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -21,6 +21,9 @@ import type { WorkspaceHostActions, WorkspaceLayerProps } from "@/components/wor
 import { createStableBackgroundProcessor, type StableBackgroundProcessor } from "@/lib/stable-background";
 import { flipLabel, oppositeFacing, supportsScreenShare, type Facing } from "@/lib/camera-facing";
 import { useCameraCount } from "@/hooks/use-camera-count";
+import { useCallQuality } from "@/hooks/use-call-quality";
+import { useLinkLost } from "@/hooks/use-link-lost";
+import { useWeakLinkHint } from "@/hooks/use-weak-link-hint";
 import { accessLevel, accessRoomFromState, canAnnotate, canModerate, isShareOwner, type AccessMember } from "@/lib/annotation-permissions";
 import { createStateRefresher, shareSnapshot, useAnnotationSync, windowTimers } from "@/hooks/use-annotation-sync";
 import { useSurfaceHub } from "@/hooks/use-surface-hub";
@@ -45,7 +48,7 @@ type Joined = {
   member: { id: string; name: string; role: Role; canAnnotate: boolean };
   sessionToken: string; livekitToken: string; livekitUrl: string; guestUrl: string; seriesUrl?: string | null; kind: RoomKind;
 };
-type Props = { id: string; joined: Joined; initialCamera: boolean; initialFacing: Facing; background: VideoBackground | null; onBackgroundChange: (background: VideoBackground | null) => void; onLeave: () => void; onEnded: () => void; connectionError: string };
+type Props = { id: string; joined: Joined; initialCamera: boolean; initialFacing: Facing; background: VideoBackground | null; onBackgroundChange: (background: VideoBackground | null) => void; onLeave: () => void; onEnded: () => void; connectionError: string; away: boolean; onMedia: (media: { microphone: boolean; camera: boolean }) => void };
 
 type FocusController = { setFocusBehavior: (behavior: "no-focus-change") => void };
 type OwnShare = { shareId: string; surface: DisplaySurface };
@@ -57,8 +60,11 @@ const moreItemClass = "flex w-full items-center gap-3 rounded-lg px-3 py-2 text-
 const NO_MEMBERS: RoomState["members"] = [];
 const chatEmoji = ["😀", "😄", "😂", "😊", "😍", "👍", "👏", "🎉", "❤️", "🙏", "🤔", "😮", "😢", "🔥", "👋", "✅", "🙌", "😎", "🤝", "💯"];
 
-export function RoomView({ id, joined, initialCamera, initialFacing, background, onBackgroundChange, onLeave, onEnded, connectionError }: Props) {
+export function RoomView({ id, joined, initialCamera, initialFacing, background, onBackgroundChange, onLeave, onEnded, connectionError, away, onMedia }: Props) {
   const room = useRoomContext();
+  const connection = useConnectionState(room);
+  const offline = useLinkLost(connection, away);
+  const { canPlayAudio, startAudio } = useAudioPlayback(room);
   const participants = useParticipants();
   const cameras = useTracks([Track.Source.Camera]);
   const screens = useTracks([Track.Source.ScreenShare]);
@@ -278,12 +284,17 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
       setMic(room.localParticipant.isMicrophoneEnabled);
       setCam(room.localParticipant.isCameraEnabled);
       if (!room.localParticipant.isCameraEnabled) { cameraProcessor.current = null; appliedBackgroundUrl.current = null; }
+      // What to restore after a lost connection. A disconnect takes the tracks down too, in one go and still «connected»:
+      // looking a moment later tells it from the member's own click.
+      queueMicrotask(() => {
+        if (room.state === ConnectionState.Connected) onMedia({ microphone: room.localParticipant.isMicrophoneEnabled, camera: room.localParticipant.isCameraEnabled });
+      });
     };
     // Muted and unmuted too: the teacher's «Выключить звук» mutes the track without unpublishing it.
     const events = [RoomEvent.LocalTrackPublished, RoomEvent.LocalTrackUnpublished, RoomEvent.TrackMuted, RoomEvent.TrackUnmuted] as const;
     for (const event of events) room.on(event, syncMedia);
     return () => { for (const event of events) room.off(event, syncMedia); };
-  }, [room]);
+  }, [room, onMedia]);
 
   async function action(path: string, body: Record<string, unknown>, loading = "") {
     setBusy(loading); setError("");
@@ -378,6 +389,10 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
     previousBackground.current = background;
     void applyCurrentBackground();
   }, [background, applyCurrentBackground]);
+
+  const turnCameraOff = useCallback(() => { void room.localParticipant.setCameraEnabled(false); }, [room]);
+  useWeakLinkHint(room, cam, turnCameraOff);
+  useCallQuality(room, id);
 
   async function toggleCam() {
     if (!cam) { await startCamera(); return; }
@@ -506,7 +521,9 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
 
   useEffect(() => {
     const unpublished = (publication: LocalTrackPublication) => {
-      if (publication.source === Track.Source.ScreenShare && !stoppingShare.current && !endedRef.current) void stopShare();
+      if (publication.source !== Track.Source.ScreenShare || stoppingShare.current || endedRef.current) return;
+      // Taken down by a lost connection: joining again ends the share on the server.
+      queueMicrotask(() => { if (room.state !== ConnectionState.Disconnected) void stopShare(); });
     };
     room.on(RoomEvent.LocalTrackUnpublished, unpublished);
     return () => { room.off(RoomEvent.LocalTrackUnpublished, unpublished); };
@@ -611,7 +628,7 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
   const shareStatus = role !== "host" && ["pending", "approved", "denied"].includes(myShareRequest?.status || "") ? myShareRequest?.status === "pending" ? "Ждём ведущего" : myShareRequest?.status === "approved" ? "Показ разрешён" : "Ведущий отклонил" : null;
   // One message at a time, over the stage: it never pushes the stage down. ✕ closes whichever is shown.
   const shownConnection = connectionError && connectionError !== dismissed ? connectionError : "";
-  const alertText = shownConnection || error || pollError;
+  const alertText = shownConnection || error || (offline ? "" : pollError);
   const closeAlert = () => { if (shownConnection) setDismissed(shownConnection); else { setError(""); setPollError(""); } };
   // «Ещё» gathers what the footer hides on narrow phones; in landscape (header hidden) also the guest link and «Закончить конференцию».
   const layerProps: PresentationLayerProps = { sync, selfId: joined.member.id, canDraw, canModerate: canModerateShare, armedByDefault: role === "host" || shareOwner, coarse, sharingScreen: isSharing };
@@ -661,6 +678,9 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
     </header>}
 
     <div className="relative flex min-h-0 min-w-0 flex-1">
+      {(offline || !canPlayAudio) && <div role="status" className={`absolute inset-x-2 z-50 mx-auto flex w-fit max-w-[560px] items-center gap-3 rounded-xl bg-amber-300 px-4 py-2 text-sm font-medium text-[#10243a] shadow-2xl ${alertText ? expanded ? "top-28" : "top-16" : expanded ? "top-14" : "top-2"}`}>
+        {offline ? <><span aria-hidden className="size-2 shrink-0 animate-pulse rounded-full bg-[#10243a]" />Связь прервалась, восстанавливаем…</> : <><span>Браузер не включил звук комнаты</span><Button size="sm" className="shrink-0" onClick={() => void startAudio()}><Volume2 size={16} />Включить звук</Button></>}
+      </div>}
       {alertText && <div role="alert" className={`absolute inset-x-2 z-50 mx-auto flex max-w-[560px] items-center justify-between gap-3 rounded-xl bg-rose-500/95 py-1.5 pl-4 pr-1.5 text-sm text-white shadow-2xl ${expanded ? "top-14" : "top-2"} ${!expanded && panel ? "md:right-[368px] short:right-[348px]" : ""}`}><span className="min-w-0 break-words">{alertText}</span><Button variant="ghost" size="icon-sm" aria-label="Закрыть сообщение" className="shrink-0 text-white hover:bg-white/15 hover:text-white" onClick={closeAlert}><X size={16} /></Button></div>}
       <section className={`isolate flex min-w-0 flex-1 flex-col ${stage === "grid" ? "bg-[#0e192c] p-3 sm:p-5" : ""}`}>
         {stage === "workspace" && view ? <WorkspaceArea view={view} roomId={id} isHost={role === "host"} canDraw={canDrawBoard} coarse={coarse} members={tileMembers} renderTile={renderParticipantTile} renderParticipantList={renderParticipantList} layer={workspaceLayer} follow={follow} host={workspaceHost} upload={materials.upload} expanded={expanded} onExpand={() => setExpandedStage(`ws:${view.id}`)} onCollapse={() => setExpandedStage(null)} onShowShare={shareActive ? () => chooseStage("share") : undefined} />
@@ -695,12 +715,12 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
       {recordingStatus === "recording" && <span title="Идёт запись" className="hidden size-2.5 shrink-0 animate-pulse rounded-full bg-rose-400 short:block" />}
       <div className="-my-1 flex min-w-0 flex-1 items-center justify-center-safe gap-1 overflow-x-auto py-1 sm:gap-2 short:min-h-0 short:w-full short:flex-col short:justify-start short:gap-1 short:overflow-x-hidden short:overflow-y-auto">
         {canPublish && <>
-          <Button variant="secondary" size="icon-lg" title={mic ? "Выключить микрофон" : "Включить микрофон"} aria-label={mic ? "Выключить микрофон" : "Включить микрофон"} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleMic()}>{mic ? <Mic /> : <MicOff />}</Button>
+          <Button variant="secondary" size="icon-lg" title={mic ? "Выключить микрофон" : "Включить микрофон"} aria-label={mic ? "Выключить микрофон" : "Включить микрофон"} disabled={away} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleMic()}>{mic ? <Mic /> : <MicOff />}</Button>
           <Popover>
             <PopoverTrigger asChild><Button variant="secondary" size="icon-xs" title="Настройки микрофона" aria-label="Настройки микрофона" className="relative z-10 -ml-4 self-end rounded-full bg-[var(--control)] text-foreground ring-2 ring-[#15243a] hover:bg-[var(--control-hover)] max-sm:hidden short:hidden"><ChevronUp /></Button></PopoverTrigger>
             <PopoverContent side="top" align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-72 overflow-y-auto border-border bg-popover p-1.5 text-foreground">{noiseItem}</PopoverContent>
           </Popover>
-          <Button variant="secondary" size="icon-lg" title={cam ? "Выключить камеру" : "Включить камеру"} aria-label={cam ? "Выключить камеру" : "Включить камеру"} disabled={cameraBusy} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleCam()}>{cam ? <Video /> : <VideoOff />}</Button>
+          <Button variant="secondary" size="icon-lg" title={cam ? "Выключить камеру" : "Включить камеру"} aria-label={cam ? "Выключить камеру" : "Включить камеру"} disabled={cameraBusy || away} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleCam()}>{cam ? <Video /> : <VideoOff />}</Button>
           {canFlip && <Button variant="secondary" size="icon-lg" title={flipLabel(facing)} aria-label={flipLabel(facing)} disabled={cameraBusy} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void flipCamera()}><SwitchCamera /></Button>}
           <div className="max-sm:hidden short:hidden"><BackgroundPicker background={background} onChange={onBackgroundChange} onError={setError} compact /></div>
           {canShareScreen && <Button variant="secondary" size="icon-lg" title={isSharing ? "Остановить демонстрацию" : role === "host" || myShareRequest?.status === "approved" ? "Показать экран" : myShareRequest?.status === "pending" ? "Отменить запрос на показ" : myShareRequest?.status === "active" ? "Подключаем показ" : "Запросить показ экрана"} aria-label={isSharing ? "Остановить демонстрацию" : role === "host" || myShareRequest?.status === "approved" ? "Показать экран" : myShareRequest?.status === "pending" ? "Отменить запрос на показ" : myShareRequest?.status === "active" ? "Подключаем показ" : "Запросить показ экрана"} disabled={busy === "share" || busy === "shareRequest" || (role !== "host" && myShareRequest?.status === "active" && !isSharing)} className={`rounded-full hover:bg-[var(--control-hover)] ${railSize} ${isSharing || myShareRequest?.status === "approved" ? "!bg-[var(--control-active)] !text-[var(--control-active-foreground)]" : "bg-[var(--control)] text-foreground"}`} onClick={() => {

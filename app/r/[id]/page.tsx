@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { LiveKitRoom } from "@livekit/components-react";
-import { createLocalVideoTrack, type LocalVideoTrack, type RoomOptions } from "livekit-client";
+import { ConnectionError, createLocalVideoTrack, type LocalVideoTrack, type RoomOptions } from "livekit-client";
 import { ArrowLeft, Camera, CameraOff, Mic, MicOff, SwitchCamera, Video, Users, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -15,6 +15,8 @@ import { createStableBackgroundProcessor } from "@/lib/stable-background";
 import { DEFAULT_FACING, flipLabel, oppositeFacing, type Facing } from "@/lib/camera-facing";
 import { useCameraCount } from "@/hooks/use-camera-count";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { useRoomRejoin } from "@/hooks/use-room-rejoin";
+import { stopMessage } from "@/lib/room-rejoin";
 import { useNoiseFilterPref, useNoiseFilterSupported } from "@/hooks/use-noise-filter-pref";
 import type { RoomKind, Role } from "@/lib/confa-types";
 
@@ -27,6 +29,22 @@ type Joined = {
 // shows it; a publisher does not encode the layers nobody asked for. One object for the life of the page: a new one
 // would make LiveKitRoom build a new room.
 const ROOM_OPTIONS: RoomOptions = { adaptiveStream: { pixelDensity: "screen" }, dynacast: true };
+
+// previous: the session of a member who has been here. rejoin: only as that member, never as a new one.
+async function requestJoin(id: string, name: string, previous: string | null, rejoin = false): Promise<Joined> {
+  const hostSecret = new URLSearchParams(location.hash.slice(1)).get("host");
+  // Not AbortSignal.timeout: iOS 15 does not have it.
+  const abort = new AbortController();
+  const timer = window.setTimeout(() => abort.abort(), 20_000);
+  const response = await fetch(`/api/rooms/${id}/join`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...(previous ? { Authorization: `Bearer ${previous}` } : {}) },
+    body: JSON.stringify({ name, hostSecret, ...(rejoin ? { rejoin } : {}) }),
+    signal: abort.signal,
+  }).finally(() => window.clearTimeout(timer));
+  const result = await response.json().catch(() => ({})) as Joined & { error?: string };
+  if (!response.ok) throw Object.assign(new Error(result.error || "Не удалось войти"), { status: response.status });
+  return result;
+}
 
 export default function RoomPage() {
   const params = useParams();
@@ -123,20 +141,42 @@ export default function RoomPage() {
     };
   }, [camera, background, joined, coarse, facing]);
 
+  // What this member had on, kept up to date by the room: a comeback restores that, not the choice made before joining.
+  const media = useRef({ microphone: false, camera: false });
+  const keepMedia = useCallback((next: { microphone: boolean; camera: boolean }) => { media.current = next; }, []);
+
+  function leaveEnded() {
+    setJoined(null);
+    if (joined?.seriesUrl) window.location.assign(joined.seriesUrl);
+    else setConferenceEnded(true);
+  }
+
+  const { away, onDisconnected, onConnected } = useRoomRejoin<Joined>({
+    join: () => {
+      if (!joined) throw new Error("not joined");
+      return requestJoin(id, joined.member.name, joined.sessionToken, true);
+    },
+    // A new LiveKit token makes LiveKitRoom connect the same room again; the session stays the one the page works with.
+    // The role may have changed since: a viewer called to the stage gets the microphone back too.
+    onJoined: (result) => {
+      setMicrophone(media.current.microphone);
+      setCamera(media.current.camera);
+      setJoined((current) => current && { ...current, member: { ...current.member, role: result.member.role }, livekitToken: result.livekitToken, livekitUrl: result.livekitUrl });
+    },
+    onStop: (stop) => { if (stop === "ended") leaveEnded(); else setError(stopMessage(stop)); },
+  });
+  // Stable: LiveKitRoom connects again, with the old token, whenever this handler changes. A failed connection is
+  // reported to onDisconnected as well, and the page is already coming back; here only a refused microphone is news.
+  const onRoomError = useCallback((cause: Error) => { if (!(cause instanceof ConnectionError)) setError(cause.message); }, []);
+
   async function join() {
     if (!name.trim()) { setError("Введите имя"); return; }
     setBusy(true); setError("");
     try {
-      const previous = sessionStorage.getItem(`confa-session-${id}`);
-      const hostSecret = new URLSearchParams(location.hash.slice(1)).get("host");
-      const response = await fetch(`/api/rooms/${id}/join`, {
-        method: "POST", headers: { "Content-Type": "application/json", ...(previous ? { Authorization: `Bearer ${previous}` } : {}) },
-        body: JSON.stringify({ name: name.trim(), hostSecret }),
-      });
-      const result = await response.json() as Joined & { error?: string };
-      if (!response.ok) throw new Error(result.error || "Не удалось войти");
+      const result = await requestJoin(id, name.trim(), sessionStorage.getItem(`confa-session-${id}`));
       localStorage.setItem("confa-name", name.trim());
       sessionStorage.setItem(`confa-session-${id}`, result.sessionToken);
+      media.current = { microphone: result.member.role !== "viewer" && microphone, camera };
       setJoined(result);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось войти"); }
     finally { setBusy(false); }
@@ -144,8 +184,8 @@ export default function RoomPage() {
 
   if (conferenceEnded) return <main className="relative grid min-h-dvh place-items-center bg-background px-5 text-foreground"><ThemeToggle compact className="absolute right-5 top-5" /><div className="text-center"><h1 className="text-3xl font-semibold">Конференция завершена</h1><p className="mt-3 text-[var(--text-subtle)]">Ведущий закончил конференцию для всех участников.</p><Button className="mt-6" onClick={() => window.location.assign("/")}>На главную</Button></div></main>;
 
-  if (joined) return <LiveKitRoom token={joined.livekitToken} serverUrl={joined.livekitUrl} options={ROOM_OPTIONS} connect audio={joined.member.role !== "viewer" && microphone} video={false} onError={(cause) => setError(cause.message)} onDisconnected={() => setError("Связь с комнатой прервана. Обновите страницу для повторного входа.")}>
-    <RoomView id={id} joined={joined} initialCamera={camera} initialFacing={facing} background={background} onBackgroundChange={changeBackground} onLeave={() => { setJoined(null); window.location.assign(joined.seriesUrl || "/"); }} onEnded={() => { setJoined(null); if (joined.seriesUrl) window.location.assign(joined.seriesUrl); else setConferenceEnded(true); }} connectionError={error} />
+  if (joined) return <LiveKitRoom token={joined.livekitToken} serverUrl={joined.livekitUrl} options={ROOM_OPTIONS} connect audio={joined.member.role !== "viewer" && microphone} video={false} onError={onRoomError} onConnected={onConnected} onDisconnected={onDisconnected}>
+    <RoomView id={id} joined={joined} initialCamera={camera} initialFacing={facing} background={background} onBackgroundChange={changeBackground} onLeave={() => { setJoined(null); window.location.assign(joined.seriesUrl || "/"); }} onEnded={leaveEnded} connectionError={error} away={away} onMedia={keepMedia} />
   </LiveKitRoom>;
 
   // The room can be missing, so leaving this page must bypass client-side routing.
