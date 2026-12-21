@@ -17,6 +17,8 @@ import { useCameraCount } from "@/hooks/use-camera-count";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useRoomRejoin } from "@/hooks/use-room-rejoin";
 import { stopMessage } from "@/lib/room-rejoin";
+import { useAudioDevices } from "@/hooks/use-audio-devices";
+import { AudioDeviceSelect } from "@/components/audio-device-menu";
 import { useNoiseFilterPref, useNoiseFilterSupported } from "@/hooks/use-noise-filter-pref";
 import type { RoomKind, Role } from "@/lib/confa-types";
 
@@ -55,6 +57,7 @@ export default function RoomPage() {
   const [microphone, setMicrophone] = useState(false);
   const [noiseFilter, setNoiseFilter] = useNoiseFilterPref();
   const noiseSupported = useNoiseFilterSupported();
+  const { microphone: microphoneChoice, speakers: speakersChoice } = useAudioDevices();
   const [joined, setJoined] = useState<Joined | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -212,6 +215,8 @@ export default function RoomPage() {
         <input id="display-name" autoComplete="name" maxLength={60} value={name} onChange={(event) => setName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void join(); }} placeholder="Как к вам обращаться" className="mt-2 h-13 w-full max-w-md rounded-xl border border-input bg-card px-4 text-base text-foreground outline-none placeholder:text-muted-foreground focus:border-primary" />
         <div className="mt-5"><BackgroundPicker background={background} onChange={changeBackground} onError={setError} /></div>
         <label className="mt-4 flex w-fit max-w-md items-center gap-3 text-sm text-foreground"><Switch checked={noiseFilter && noiseSupported} disabled={!noiseSupported} onCheckedChange={setNoiseFilter} className="data-[state=checked]:bg-primary data-[state=unchecked]:bg-[#314763] [&_[data-slot=switch-thumb]]:!bg-white" /><span>Шумоподавление<span className="block text-xs text-muted-foreground">{noiseSupported ? "Убирает фоновый шум: клавиатуру, вентилятор, улицу" : "Недоступно в этом браузере"}</span></span></label>
+        {/* The browser names the devices only to a page that was allowed the microphone before; others choose in the room */}
+        {microphoneChoice.devices.length > 0 && <div className="mt-4 grid max-w-md gap-3 sm:grid-cols-2"><AudioDeviceSelect label="Микрофон" choice={microphoneChoice} />{speakersChoice && speakersChoice.devices.length > 0 && <AudioDeviceSelect label="Динамики" choice={speakersChoice} />}</div>}
         <div className="mt-6"><Button className="h-13 rounded-xl bg-primary px-7 text-base font-semibold text-primary-foreground hover:bg-[var(--primary-hover)]" disabled={busy || !room || room.status !== "open"} onClick={() => void join()}>{busy ? "Подключаем…" : "Войти"}</Button></div>
         {error && <p role="alert" className="mt-4 max-w-md text-sm text-[var(--danger-text)]">{error}</p>}
         {room?.status === "ended" && <p className="mt-4 text-[var(--danger-text)]">Эта комната уже завершена</p>}

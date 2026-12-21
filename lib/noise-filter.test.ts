@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_NOISE_FILTER, noiseFilterStep, parseNoiseFilter, supportsNoiseFilter } from "./noise-filter.ts";
+import { browserProcessing, DEFAULT_NOISE_FILTER, noiseFilterStep, parseNoiseFilter, supportsNoiseFilter } from "./noise-filter.ts";
 
 describe("parseNoiseFilter", () => {
   it("is on unless the participant turned it off", () => {
@@ -8,6 +8,13 @@ describe("parseNoiseFilter", () => {
     assert.equal(parseNoiseFilter("off"), "off");
     assert.equal(parseNoiseFilter("on"), "on");
     for (const raw of [null, undefined, "", "OFF", "false", 0, {}]) assert.equal(parseNoiseFilter(raw), "on");
+  });
+});
+
+describe("browserProcessing", () => {
+  it("leaves noise to one of the two, and echo and volume always to the browser", () => {
+    assert.deepEqual(browserProcessing(true), { echoCancellation: true, autoGainControl: true, noiseSuppression: false, voiceIsolation: false });
+    assert.deepEqual(browserProcessing(false), { echoCancellation: true, autoGainControl: true, noiseSuppression: true, voiceIsolation: true });
   });
 });
 

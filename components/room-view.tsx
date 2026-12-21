@@ -39,6 +39,9 @@ import { useVisualViewportReset } from "@/hooks/use-visual-viewport-reset";
 import { useLessonTouchGuard } from "@/hooks/use-lesson-touch-guard";
 import { useDocumentPip, useDocumentPipSupported } from "@/hooks/use-document-pip";
 import { usePresenterAlerts } from "@/hooks/use-presenter-alerts";
+import { useAudioDevices, useRoomAudioDevice } from "@/hooks/use-audio-devices";
+import { useMicSilence } from "@/hooks/use-mic-silence";
+import { AudioDeviceMenu } from "@/components/audio-device-menu";
 import { useNoiseFilter } from "@/hooks/use-noise-filter";
 import { useNoiseFilterPref, useNoiseFilterSupported } from "@/hooks/use-noise-filter-pref";
 import { pipFallbackSize, readAspectRatio, readDisplaySurface, type DisplaySurface } from "@/lib/presenter-pip";
@@ -104,6 +107,9 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
   useVisualViewportReset();
   const [noiseWanted, setNoiseWanted] = useNoiseFilterPref();
   const noise = useNoiseFilter(room, noiseWanted, useNoiseFilterSupported());
+  const { microphone: microphoneChoice, speakers: speakersChoice } = useAudioDevices(room);
+  useRoomAudioDevice(room, "audioinput", microphoneChoice);
+  useRoomAudioDevice(room, "audiooutput", speakersChoice);
   const activeIds = useMemo(() => new Set(participants.map((person) => person.identity)), [participants]);
   const self = state?.members.find((item) => item.id === joined.member.id);
   const role = self?.role || joined.member.role;
@@ -392,6 +398,7 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
 
   const turnCameraOff = useCallback(() => { void room.localParticipant.setCameraEnabled(false); }, [room]);
   useWeakLinkHint(room, cam, turnCameraOff);
+  useMicSilence(room, mic && !away);
   useCallQuality(room, id);
 
   async function toggleCam() {
@@ -644,6 +651,7 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
   const noiseItem = <button type="button" role="switch" aria-checked={noise.status === "on"} disabled={noise.status === "unsupported"} className={moreItemClass} onClick={() => { if (noise.status === "failed") noise.retry(); else setNoiseWanted(noise.status !== "on"); }}>
     <AudioLines size={16} className="shrink-0" /><span className="min-w-0 flex-1">Шумоподавление{noiseNote && <span className="block text-xs text-muted-foreground">{noiseNote}</span>}</span>{noise.status === "on" && <Check size={16} className="shrink-0 text-[var(--teal-text)]" />}
   </button>;
+  const deviceItems = <AudioDeviceMenu room={room} microphoneOn={mic} microphone={microphoneChoice} speakers={speakersChoice} />;
   const workspaceLabel = !view ? "Создать доску" : view.open ? "Закрыть доску" : "Открыть доску";
   const workspaceLayer: WorkspaceLayerProps = { hub, selfId: joined.member.id, canDraw: canDrawBoard, canModerate: role === "host", armedByDefault: role === "host", coarse, sharingScreen: isSharing };
   const workspaceHost: WorkspaceHostActions | null = role === "host" ? {
@@ -718,7 +726,7 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
           <Button variant="secondary" size="icon-lg" title={mic ? "Выключить микрофон" : "Включить микрофон"} aria-label={mic ? "Выключить микрофон" : "Включить микрофон"} disabled={away} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleMic()}>{mic ? <Mic /> : <MicOff />}</Button>
           <Popover>
             <PopoverTrigger asChild><Button variant="secondary" size="icon-xs" title="Настройки микрофона" aria-label="Настройки микрофона" className="relative z-10 -ml-4 self-end rounded-full bg-[var(--control)] text-foreground ring-2 ring-[#15243a] hover:bg-[var(--control-hover)] max-sm:hidden short:hidden"><ChevronUp /></Button></PopoverTrigger>
-            <PopoverContent side="top" align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-72 overflow-y-auto border-border bg-popover p-1.5 text-foreground">{noiseItem}</PopoverContent>
+            <PopoverContent side="top" align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-72 overflow-y-auto border-border bg-popover p-1.5 text-foreground">{deviceItems}{noiseItem}</PopoverContent>
           </Popover>
           <Button variant="secondary" size="icon-lg" title={cam ? "Выключить камеру" : "Включить камеру"} aria-label={cam ? "Выключить камеру" : "Включить камеру"} disabled={cameraBusy || away} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void toggleCam()}>{cam ? <Video /> : <VideoOff />}</Button>
           {canFlip && <Button variant="secondary" size="icon-lg" title={flipLabel(facing)} aria-label={flipLabel(facing)} disabled={cameraBusy} className={`rounded-full bg-[var(--control)] text-foreground hover:bg-[var(--control-hover)] ${railSize}`} onClick={() => void flipCamera()}><SwitchCamera /></Button>}
@@ -739,7 +747,7 @@ export function RoomView({ id, joined, initialCamera, initialFacing, background,
           <PopoverContent side={isShort ? "left" : "top"} align="end" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-64 overflow-y-auto border-border bg-popover p-1.5 text-foreground">
             <ThemeToggle className="mb-1 w-full justify-start border-0 bg-transparent sm:hidden short:flex" />
             {canPublish && <div className="px-1.5 py-1"><BackgroundPicker background={background} onChange={onBackgroundChange} onError={setError} /></div>}
-            {canPublish && <div className="sm:hidden short:block">{noiseItem}</div>}
+            {canPublish && <div className="sm:hidden short:block">{deviceItems}{noiseItem}</div>}
             {shareStatus && <p className="px-3 py-1.5 text-xs text-[var(--text-subtle)]">{shareStatus}</p>}
             {role === "host" && <button type="button" className={`${moreItemClass} sm:hidden short:flex`} onClick={() => { setMoreOpen(false); toggleWorkspace(); }}><Presentation size={16} />{workspaceLabel}</button>}
             {role === "host" && <button type="button" disabled={busy === "recording" || recordingStatus === "processing"} className={moreItemClass} onClick={() => { setMoreOpen(false); toggleRecording(); }}><Radio size={16} />{recordingStatus === "recording" ? "Остановить запись" : recordingStatus === "processing" ? "Готовим запись" : "Начать запись"}</button>}
