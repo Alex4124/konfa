@@ -289,8 +289,12 @@ async function joinRoom(request: Request, id: string): Promise<Response> {
     try {
       const previousMember = await authorize(request, id);
       if ((!room.schedule_id || previousMember.role !== "host" || accountHost) && (!isHost || previousMember.role === "host")) member = previousMember;
-    } catch { /* New session */ }
+    } catch (cause) {
+      // A page that comes back by itself (hooks/use-room-rejoin.ts) is the same member or nobody.
+      if (input.rejoin === true) throw cause;
+    }
   }
+  if (!member && input.rejoin === true) throw new AppError("Войдите в комнату заново", 403);
   if (!member) {
     const role: Role = isHost ? "host" : room.kind === "meeting" ? "speaker" : "viewer";
     const memberId = crypto.randomUUID();
